@@ -1,0 +1,248 @@
+From ea06676b4020607b900e95dd000a9362589588ac Mon Sep 17 00:00:00 2001
+From: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+Date: Sun, 27 Dec 2026 12:15:22 +0500
+Subject: [PATCH] fortify: improve Clang diagnostics for printf and related
+ wrappers
+
+This is the diagnostic part of Adrian's original patch, split from
+the memory-check fix so both can be reviewed on their own. The
+work is Adrian's, and he has handed authorship over to me.
+
+glibc 2.41 and later improved Clang fortify support. Rebasing the
+ChromeOS toolchain test suite [1] on top of these changes exposed
+some missing diagnostics and object-size mode mismatches.
+
+The object-size mode used by an argument must match the mode used
+by the check it is passed to. The mode-1 argument form must be
+used with mode-1 checks, and the mode-0 argument form with
+mode-0 checks. A mismatch can let Clang print a diagnostic
+without terminating the process.
+
+This patch adds the missing format attributes to the Clang
+printf-family and syslog overloads so Clang performs format
+checking on par with GCC.
+
+It also fixes the object-size mode mismatches in readlink,
+mbstowcs, wcsncpy, and wcpncpy. Additionally, it adds a warning
+to wcstombs when the requested length exceeds the known buffer
+size, and to getwd when the buffer size is unknown.
+
+Based on a patch by George Burges with contributions from Andrej Shadura. [2]
+Link: https://chromium.googlesource.com/chromiumos/platform2/+/refs/heads/main/cros-toolchain/fortify-tests/clang-fortify-tests.cpp [1]
+Link: https://chromium.googlesource.com/chromiumos/overlays/chromiumos-overlay/+/refs/heads/staging-infra-release-R135-16209.B/sys-libs/glibc/files/local/glibc-2.39/0005-glibc-add-clang-style-FORTIFY.patch [2]
+Signed-off-by: Adrian Ratiu <adrian.ratiu@collabora.com>
+Acked-by: Andrej Shadura <andrew.shadura@collabora.co.uk>
+Signed-off-by: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+---
+ libio/bits/stdio2.h  | 38 ++++++++++++++++++++++++++------------
+ misc/bits/syslog.h   |  6 ++++--
+ posix/bits/unistd.h  |  5 ++++-
+ stdlib/bits/stdlib.h |  5 ++++-
+ wcsmbs/bits/wchar2.h |  4 ++--
+ 5 files changed, 40 insertions(+), 18 deletions(-)
+
+diff --git a/libio/bits/stdio2.h b/libio/bits/stdio2.h
+index 193494db..294515d5 100644
+--- a/libio/bits/stdio2.h
++++ b/libio/bits/stdio2.h
+@@ -33,7 +33,8 @@ __NTH (sprintf (char *__restrict __s, const char *__restrict __fmt, ...))
+ }
+ #elif __fortify_use_clang
+ /* clang does not have __va_arg_pack, so defer to va_arg version.  */
+-__fortify_function_error_function __attribute_overloadable__ int
++__fortify_function_error_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 2, 3))) int
+ __NTH (sprintf (__fortify_clang_overload_arg (char *, __restrict, __s),
+ 		const char *__restrict __fmt, ...))
+ {
+@@ -71,9 +72,13 @@ __NTH (snprintf (char *__restrict __s, size_t __n,
+ }
+ # elif __fortify_use_clang
+ /* clang does not have __va_arg_pack, so defer to va_arg version.  */
+-__fortify_function_error_function __attribute_overloadable__ int
++__fortify_function_error_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 3, 4))) int
+ __NTH (snprintf (__fortify_clang_overload_arg (char *, __restrict, __s),
+ 		 size_t __n, const char *__restrict __fmt, ...))
++     __fortify_clang_warning_only_if_bos_lt(__n, __s,
++					    "call to snprintf may overflow "
++					    "the destination buffer")
+ {
+   __gnuc_va_list __fortify_ap;
+   __builtin_va_start (__fortify_ap, __fmt);
+@@ -89,13 +94,14 @@ __NTH (snprintf (__fortify_clang_overload_arg (char *, __restrict, __s),
+ 			    __glibc_objsize (str), __VA_ARGS__)
+ # endif
+ 
+-__fortify_function __attribute_overloadable__ int
++__fortify_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 3, 0))) int
+ __NTH (vsnprintf (__fortify_clang_overload_arg (char *, __restrict, __s),
+ 		  size_t __n, const char *__restrict __fmt,
+ 		  __gnuc_va_list __ap))
+-     __fortify_clang_warning (__fortify_clang_bos_static_lt (__n, __s),
+-			      "call to vsnprintf may overflow the destination "
+-			      "buffer")
++     __fortify_clang_warning_only_if_bos_lt(__n, __s,
++					    "call to vsnprintf may overflow "
++					    "the destination buffer")
+ {
+   return __builtin___vsnprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+ 				    __glibc_objsize (__s), __fmt, __ap);
+@@ -119,7 +125,9 @@ printf (const char *__restrict __fmt, ...)
+ }
+ # elif __fortify_use_clang
+ /* clang does not have __va_arg_pack, so defer to va_arg version.  */
+-__fortify_function_error_function __attribute_overloadable__ __nonnull ((1)) int
++__fortify_function_error_function __attribute_overloadable__ __nonnull ((1))
++__attribute__ ((__format__ (__printf__, 2, 3)))
++int
+ fprintf (__fortify_clang_overload_arg (FILE *, __restrict, __stream),
+ 	 const char *__restrict __fmt, ...)
+ {
+@@ -131,7 +139,8 @@ fprintf (__fortify_clang_overload_arg (FILE *, __restrict, __stream),
+   return __r;
+ }
+ 
+-__fortify_function_error_function __attribute_overloadable__ int
++__fortify_function_error_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 1, 2))) int
+ printf (__fortify_clang_overload_arg (const char *, __restrict, __fmt), ...)
+ {
+   __gnuc_va_list __fortify_ap;
+@@ -148,7 +157,8 @@ printf (__fortify_clang_overload_arg (const char *, __restrict, __fmt), ...)
+   __fprintf_chk (stream, __USE_FORTIFY_LEVEL - 1, __VA_ARGS__)
+ # endif
+ 
+-__fortify_function __attribute_overloadable__ int
++__fortify_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 1, 0))) int
+ vprintf (__fortify_clang_overload_arg (const char *, __restrict, __fmt),
+ 	 __gnuc_va_list __ap)
+ {
+@@ -175,7 +185,8 @@ dprintf (int __fd, const char *__restrict __fmt, ...)
+ 			__va_arg_pack ());
+ }
+ #  elif __fortify_use_clang
+-__fortify_function_error_function __attribute_overloadable__ int
++__fortify_function_error_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 2, 3))) int
+ dprintf (int __fd, __fortify_clang_overload_arg (const char *, __restrict,
+ 						 __fmt), ...)
+ {
+@@ -223,7 +234,9 @@ __NTH (obstack_printf (struct obstack *__restrict __obstack,
+ 			       __va_arg_pack ());
+ }
+ #  elif __fortify_use_clang
+-__fortify_function_error_function __attribute_overloadable__ int
++__fortify_function_error_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 2, 3)))
++__wur int
+ __NTH (asprintf (__fortify_clang_overload_arg (char **, __restrict, __ptr),
+ 		 const char *__restrict __fmt, ...))
+ {
+@@ -247,7 +260,8 @@ __NTH (__asprintf (__fortify_clang_overload_arg (char **, __restrict, __ptr),
+   return __r;
+ }
+ 
+-__fortify_function_error_function __attribute_overloadable__ int
++__fortify_function_error_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 2, 3))) int
+ __NTH (obstack_printf (__fortify_clang_overload_arg (struct obstack *,
+ 						     __restrict, __obstack),
+ 		       const char *__restrict __fmt, ...))
+diff --git a/misc/bits/syslog.h b/misc/bits/syslog.h
+index 30b44148..2c5f21e4 100644
+--- a/misc/bits/syslog.h
++++ b/misc/bits/syslog.h
+@@ -37,7 +37,8 @@ syslog (int __pri, const char *__fmt, ...)
+   __syslog_chk (__pri, __USE_FORTIFY_LEVEL - 1, __fmt, __va_arg_pack ());
+ }
+ #elif __fortify_use_clang && defined __USE_MISC
+-__fortify_function_error_function __attribute_overloadable__ void
++__fortify_function_error_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 2, 3))) void
+ syslog (int __pri, __fortify_clang_overload_arg (const char *, , __fmt), ...)
+ {
+   __gnuc_va_list __fortify_ap;
+@@ -52,7 +53,8 @@ syslog (int __pri, __fortify_clang_overload_arg (const char *, , __fmt), ...)
+ 
+ 
+ #ifdef __USE_MISC
+-__fortify_function __attribute_overloadable__ void
++__fortify_function __attribute_overloadable__
++__attribute__ ((__format__ (__printf__, 2, 0))) void
+ vsyslog (int __pri, __fortify_clang_overload_arg (const char *, ,__fmt),
+ 	 __gnuc_va_list __ap)
+ {
+diff --git a/posix/bits/unistd.h b/posix/bits/unistd.h
+index f8d75eb8..bdc86f2e 100644
+--- a/posix/bits/unistd.h
++++ b/posix/bits/unistd.h
+@@ -79,7 +79,7 @@ pread64 (int __fd, __fortify_clang_overload_arg0 (void *, ,__buf),
+ #if defined __USE_XOPEN_EXTENDED || defined __USE_XOPEN2K
+ __fortify_function __attribute_overloadable__ __nonnull ((1, 2)) __wur ssize_t
+ __NTH (readlink (const char *__restrict __path,
+-		 __fortify_clang_overload_arg0 (char *, __restrict, __buf),
++		 __fortify_clang_overload_arg (char *, __restrict, __buf),
+ 		 size_t __len))
+      __fortify_clang_warning_only_if_bos_lt (__len, __buf,
+ 					     "readlink called with bigger length "
+@@ -122,6 +122,9 @@ __NTH (getcwd (__fortify_clang_overload_arg (char *, , __buf), size_t __size))
+ __fortify_function __attribute_overloadable__ __nonnull ((1))
+ __attribute_deprecated__ __wur char *
+ __NTH (getwd (__fortify_clang_overload_arg (char *,, __buf)))
++     __fortify_clang_warning (__glibc_objsize (__buf) == (size_t) -1,
++			      "please use getcwd instead, as getwd "
++			      "doesn't specify buffer size")
+ {
+   if (__glibc_objsize (__buf) != (size_t) -1)
+     return __getwd_chk (__buf, __glibc_objsize (__buf));
+diff --git a/stdlib/bits/stdlib.h b/stdlib/bits/stdlib.h
+index d35e2c51..b6da0c0d 100644
+--- a/stdlib/bits/stdlib.h
++++ b/stdlib/bits/stdlib.h
+@@ -129,7 +129,7 @@ __fortify_function __attribute_overloadable__ size_t
+ __NTH (mbstowcs (__fortify_clang_overload_arg (wchar_t *, __restrict, __dst),
+ 		 const char *__restrict __src,
+ 		 size_t __len))
+-     __fortify_clang_warning_only_if_bos0_lt2 (__len, __dst, sizeof (wchar_t),
++     __fortify_clang_warning_only_if_bos_lt2 (__len, __dst, sizeof (wchar_t),
+ 					       "mbstowcs called with dst buffer "
+ 					       "smaller than len * sizeof (wchar_t)")
+ {
+@@ -159,6 +159,9 @@ __fortify_function __attribute_overloadable__ size_t
+ __NTH (wcstombs (__fortify_clang_overload_arg (char *, __restrict, __dst),
+ 		 const wchar_t *__restrict __src,
+ 		 size_t __len))
++     __fortify_clang_warning_only_if_bos_lt (__len, __dst,
++					      "wcstombs called with dst buffer "
++					      "smaller than len")
+ {
+   return __glibc_fortify (wcstombs, __len, sizeof (char),
+ 			  __glibc_objsize (__dst),
+diff --git a/wcsmbs/bits/wchar2.h b/wcsmbs/bits/wchar2.h
+index 3ef04e58..ef7d7f58 100644
+--- a/wcsmbs/bits/wchar2.h
++++ b/wcsmbs/bits/wchar2.h
+@@ -93,7 +93,7 @@ __NTH (wcpcpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __dest),
+ __fortify_function __attribute_overloadable__ wchar_t *
+ __NTH (wcsncpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __dest),
+ 		const wchar_t *__restrict __src, size_t __n))
+-     __fortify_clang_warning_only_if_bos0_lt2 (__n, __dest, sizeof (wchar_t),
++     __fortify_clang_warning_only_if_bos_lt2 (__n, __dest, sizeof (wchar_t),
+ 					       "wcsncpy called with length bigger "
+ 					       "than size of destination buffer")
+ {
+@@ -105,7 +105,7 @@ __NTH (wcsncpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __dest),
+ __fortify_function __attribute_overloadable__ wchar_t *
+ __NTH (wcpncpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __dest),
+ 		const wchar_t *__restrict __src, size_t __n))
+-     __fortify_clang_warning_only_if_bos0_lt2 (__n, __dest, sizeof (wchar_t),
++     __fortify_clang_warning_only_if_bos_lt2 (__n, __dest, sizeof (wchar_t),
+ 					       "wcpncpy called with length bigger "
+ 					       "than size of destination buffer")
+ {
+-- 
+2.53.0
+

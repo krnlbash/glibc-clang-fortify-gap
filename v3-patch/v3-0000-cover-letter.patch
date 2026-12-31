@@ -1,0 +1,97 @@
+From d0617808a429c715548da28d1cd4f8203efa8ba9 Mon Sep 17 00:00:00 2001
+From: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+Date: Tue, 29 Dec 2026 09:49:58 +0500
+Subject: [PATCH v3 0/2] fortify: Fix Clang counted_by bounds checks
+
+Clang misses fortify checks on counted_by buffers when the
+destination is passed through a function parameter. GCC checks
+these calls. This series addresses BZ 35247.
+
+Patch 1/2 fixes the missing checks in the raw memory functions.
+Patch 2/2 adds a regression test for all 12 affected functions.
+
+This work is based on Adrian Ratiu's March 2025 patch [1].
+On December 24, Adrian said I could take authorship of the
+patch. He also mentioned that he would be mostly offline
+until February [2].
+
+Andrej Shadura acked an earlier version of the patch. Since
+the patch has changed since then, I have removed his Acked-by
+from Patch 1/2 and noted his earlier acknowledgement here.
+
+Changes since v2:
+
+* Added explicit_bzero and memset_explicit to the fix.
+* Restored __nonnull on the Clang overloads, which v2 had
+  dropped.
+* Removed __restrict from memmove and memset, which v2 had
+  added by mistake. Gabriel Ravier pointed out the memmove
+  issue.
+* Moved the Clang diagnostic changes to a separate patch
+  that will follow later.
+* Reworked the test:
+  * Replaced the custom guard-page code with glibc's
+    guard-page helper.
+  * Added an exact-fit case.
+  * Changed the overflow case from 16 elements past the end
+    to just one element past the end.
+  * Added bcopy, bzero, wmempcpy, explicit_bzero and
+    memset_explicit.
+  * Added checks for the written bytes and the fortify
+    error message.
+  * Added compiler version checks for GCC 16 and Clang 21.
+* Rebased the series onto current master.
+
+Testing:
+
+* Base: glibc master, commit 4312f67e, on x86_64.
+* Compilers: GCC 16.2.0 and Clang 21.1.8.
+* glibc was built with GCC.
+* All 18 existing fortify test variants pass with both
+  compilers, with and without the fix.
+* The new test passes with the fix on both compilers.
+* Without the fix, the test catches missing checks for all
+  12 functions on Clang. All 12 pass on GCC.
+* The installed-header checks pass with GCC.
+* The test reports UNSUPPORTED below _FORTIFY_SOURCE=3
+  and checks for GCC 16 and Clang 21. I have not tested it
+  with older compiler versions.
+
+LLM use:
+
+I had initially planned to write the v3 test, cover letter and
+commit messages without using an LLM, but I ended up using AI
+assistance.
+
+Claude helped with an earlier version of the header changes,
+test ideas, fact lists, and reviewing drafts and test results.
+
+I made the final header changes on top of Adrian's patch, wrote
+the final test, and ran the builds and tests myself. I also
+finalized the cover letter and commit messages with AI
+assistance.
+
+I understand the changes and can answer questions about them.
+Is this level of AI assistance acceptable for glibc
+contributions?
+
+[1] https://sourceware.org/pipermail/libc-alpha/2025-March/165552.html
+[2] https://sourceware.org/pipermail/libc-alpha/2026-December/183481.html
+
+Muhammad Abdullah Maaz (2):
+  fortify: Fix Clang counted_by bounds checks (BZ 35247)
+  debug: Add Clang counted_by fortify regression test
+
+ debug/Makefile                       |   6 +
+ debug/tst-fortify-clang-counted-by.c | 245 +++++++++++++++++++++++++++
+ string/bits/string_fortified.h       |  38 +++--
+ string/bits/strings_fortified.h      |  12 +-
+ wcsmbs/bits/wchar2.h                 |   8 +-
+ 5 files changed, 287 insertions(+), 22 deletions(-)
+ create mode 100644 debug/tst-fortify-clang-counted-by.c
+
+
+base-commit: 4312f67e4b68e5a905c221245ed000c49e3953c2
+-- 
+2.53.0
+

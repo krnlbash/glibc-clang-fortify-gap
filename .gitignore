@@ -1,0 +1,6 @@
+*.o
+tools/repro
+tools/fortify_diff.gcc
+tools/fortify_diff.clang
+tools/out.gcc
+tools/out.clang

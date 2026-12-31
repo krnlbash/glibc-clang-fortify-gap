@@ -1,0 +1,188 @@
+From 4beac7473a6859e7a5e127512c6534182cbd4e10 Mon Sep 17 00:00:00 2001
+From: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+Date: Tue, 29 Dec 2026 09:44:52 +0500
+Subject: [PATCH v3 1/2] fortify: Fix Clang counted_by bounds checks (BZ 35247)
+
+With Clang and _FORTIFY_SOURCE=3, raw memory functions miss
+bounds checks when a counted_by destination is passed through
+a function parameter. GCC checks these calls.
+
+The memcpy, memmove, mempcpy, memset, bcopy, bzero,
+explicit_bzero and memset_explicit wrappers are missing the
+object-size hint. The wmemcpy, wmemmove, wmempcpy and wmemset
+wrappers use a mode-1 hint with a mode-0 check. In both cases,
+the size is treated as unknown ((size_t)-1), so the check is
+skipped.
+
+Add the object-size hint in mode 0 to the first group. Change
+the hint in the wmem* wrappers from mode 1 to mode 0. Keep
+__nonnull on the Clang overloads because Clang uses a separate
+overload for these calls, and it does not inherit the attribute
+from the regular declaration.
+
+Based on a patch by George Burgess with contributions from Andrej Shadura.
+
+Adrian Ratiu's patch covered the other 10 functions. I added
+explicit_bzero, memset_explicit and __nonnull on the Clang
+overloads.
+
+Signed-off-by: Adrian Ratiu <adrian.ratiu@collabora.com>
+Signed-off-by: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+---
+ string/bits/string_fortified.h  | 38 +++++++++++++++++++++------------
+ string/bits/strings_fortified.h | 12 +++++++----
+ wcsmbs/bits/wchar2.h            |  8 +++----
+ 3 files changed, 36 insertions(+), 22 deletions(-)
+
+diff --git a/string/bits/string_fortified.h b/string/bits/string_fortified.h
+index ae97bb55..67aae269 100644
+--- a/string/bits/string_fortified.h
++++ b/string/bits/string_fortified.h
+@@ -22,25 +22,29 @@
+ # error "Never use <bits/string_fortified.h> directly; include <string.h> instead."
+ #endif
+ 
+-__fortify_function void *
+-__NTH (memcpy (void *__restrict __dest, const void *__restrict __src,
+-	       size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1, 2)) void *
++__NTH (memcpy (__fortify_clang_overload_arg0 (void *, __restrict, __dest),
++	       const void *__restrict __src, size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   return __builtin___memcpy_chk (__dest, __src, __len,
+ 				 __glibc_objsize0 (__dest));
+ }
+ 
+-__fortify_function void *
+-__NTH (memmove (void *__dest, const void *__src, size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1, 2)) void *
++__NTH (memmove (__fortify_clang_overload_arg0 (void *, , __dest),
++		const void *__src, size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   return __builtin___memmove_chk (__dest, __src, __len,
+ 				  __glibc_objsize0 (__dest));
+ }
+ 
+ #ifdef __USE_GNU
+-__fortify_function void *
+-__NTH (mempcpy (void *__restrict __dest, const void *__restrict __src,
+-		size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1, 2)) void *
++__NTH (mempcpy (__fortify_clang_overload_arg0 (void *, __restrict, __dest),
++		const void *__restrict __src, size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   return __builtin___mempcpy_chk (__dest, __src, __len,
+ 				  __glibc_objsize0 (__dest));
+@@ -53,8 +57,10 @@ __NTH (mempcpy (void *__restrict __dest, const void *__restrict __src,
+    especially problematic if the intended fill value is zero.  In this
+    case no work is done at all.  We detect these problems by referring
+    non-existing functions.  */
+-__fortify_function void *
+-__NTH (memset (void *__dest, int __ch, size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1)) void *
++__NTH (memset (__fortify_clang_overload_arg0 (void *, , __dest),
++	       int __ch, size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   return __builtin___memset_chk (__dest, __ch, __len,
+ 				 __glibc_objsize0 (__dest));
+@@ -64,8 +70,10 @@ __NTH (memset (void *__dest, int __ch, size_t __len))
+ void *__memset_explicit_chk (void *__s, int __c, size_t __n, size_t __destlen)
+      __THROW __nonnull ((1)) __fortified_attr_access (__write_only__, 1, 3);
+ 
+-__fortify_function void *
+-__NTH (memset_explicit (void *__dest, int __ch, size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1)) void *
++__NTH (memset_explicit (__fortify_clang_overload_arg0 (void *, , __dest),
++			int __ch, size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   return __memset_explicit_chk (__dest, __ch, __len,
+ 				__glibc_objsize0 (__dest));
+@@ -78,8 +86,10 @@ __NTH (memset_explicit (void *__dest, int __ch, size_t __len))
+ void __explicit_bzero_chk (void *__dest, size_t __len, size_t __destlen)
+   __THROW __nonnull ((1)) __fortified_attr_access (__write_only__, 1, 2);
+ 
+-__fortify_function void
+-__NTH (explicit_bzero (void *__dest, size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1)) void
++__NTH (explicit_bzero (__fortify_clang_overload_arg0 (void *, , __dest),
++		       size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   __explicit_bzero_chk (__dest, __len, __glibc_objsize0 (__dest));
+ }
+diff --git a/string/bits/strings_fortified.h b/string/bits/strings_fortified.h
+index 761ceebf..190200c9 100644
+--- a/string/bits/strings_fortified.h
++++ b/string/bits/strings_fortified.h
+@@ -19,15 +19,19 @@
+ #ifndef __STRINGS_FORTIFIED
+ # define __STRINGS_FORTIFIED 1
+ 
+-__fortify_function void
+-__NTH (bcopy (const void *__src, void *__dest, size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1, 2)) void
++__NTH (bcopy (const void *__src,
++	      __fortify_clang_overload_arg0 (void *, , __dest),
++	      size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   (void) __builtin___memmove_chk (__dest, __src, __len,
+ 				  __glibc_objsize0 (__dest));
+ }
+ 
+-__fortify_function void
+-__NTH (bzero (void *__dest, size_t __len))
++__fortify_function __attribute_overloadable__ __nonnull ((1)) void
++__NTH (bzero (__fortify_clang_overload_arg0 (void *, , __dest), size_t __len))
++     __fortify_clang_warn_if_dest_too_small0 (__dest, __len)
+ {
+   (void) __builtin___memset_chk (__dest, '\0', __len,
+ 				 __glibc_objsize0 (__dest));
+diff --git a/wcsmbs/bits/wchar2.h b/wcsmbs/bits/wchar2.h
+index bd99d520..56dbf421 100644
+--- a/wcsmbs/bits/wchar2.h
++++ b/wcsmbs/bits/wchar2.h
+@@ -21,7 +21,7 @@
+ #endif
+ 
+ __fortify_function __attribute_overloadable__ wchar_t *
+-__NTH (wmemcpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __s1),
++__NTH (wmemcpy (__fortify_clang_overload_arg0 (wchar_t *, __restrict, __s1),
+ 		const wchar_t *__restrict __s2, size_t __n))
+      __fortify_clang_warning_only_if_bos0_lt2 (__n, __s1, sizeof (wchar_t),
+ 					       "wmemcpy called with length bigger "
+@@ -33,7 +33,7 @@ __NTH (wmemcpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __s1),
+ }
+ 
+ __fortify_function __attribute_overloadable__ wchar_t *
+-__NTH (wmemmove (__fortify_clang_overload_arg (wchar_t *, ,__s1),
++__NTH (wmemmove (__fortify_clang_overload_arg0 (wchar_t *, ,__s1),
+ 		 const wchar_t *__s2, size_t __n))
+      __fortify_clang_warning_only_if_bos0_lt2 (__n, __s1, sizeof (wchar_t),
+ 					       "wmemmove called with length bigger "
+@@ -46,7 +46,7 @@ __NTH (wmemmove (__fortify_clang_overload_arg (wchar_t *, ,__s1),
+ 
+ #ifdef __USE_GNU
+ __fortify_function __attribute_overloadable__ wchar_t *
+-__NTH (wmempcpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __s1),
++__NTH (wmempcpy (__fortify_clang_overload_arg0 (wchar_t *, __restrict, __s1),
+ 		 const wchar_t *__restrict __s2, size_t __n))
+      __fortify_clang_warning_only_if_bos0_lt2 (__n, __s1, sizeof (wchar_t),
+ 					       "wmempcpy called with length bigger "
+@@ -59,7 +59,7 @@ __NTH (wmempcpy (__fortify_clang_overload_arg (wchar_t *, __restrict, __s1),
+ #endif
+ 
+ __fortify_function __attribute_overloadable__ wchar_t *
+-__NTH (wmemset (__fortify_clang_overload_arg (wchar_t *, ,__s), wchar_t __c,
++__NTH (wmemset (__fortify_clang_overload_arg0 (wchar_t *, ,__s), wchar_t __c,
+ 		size_t __n))
+      __fortify_clang_warning_only_if_bos0_lt2 (__n, __s, sizeof (wchar_t),
+ 					       "wmemset called with length bigger "
+-- 
+2.53.0
+

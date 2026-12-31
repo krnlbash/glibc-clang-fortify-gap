@@ -1,0 +1,68 @@
+From 3f1fc002f36f2b4954cf5870e0d400dde6a6a04b Mon Sep 17 00:00:00 2001
+From: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+Date: Thu, 24 Dec 2026 22:52:06 +0500
+Subject: [PATCH v2 0/2] fortify: fix and test Clang counted_by mem*/wmem* checking
+
+This is a v2 of Adrian Ratiu's patch "fortify: further improve Clang style
+fortify" (posted 2025-03-27 [1]), which improves _FORTIFY_SOURCE coverage
+under Clang.  The v1 thread did not conclude and a respin was expected
+(Sam James noted on a recent thread that a v2 from Adrian was being awaited).
+This v2 rebases the patch onto current master, where it still applies
+cleanly and unchanged, and adds a regression test.  Adrian has handed me
+authorship for this submission (he is offline until February); patch 1/2
+keeps his Signed-off-by and the original credits, and patch 2/2 is new.
+
+Problem recap.  With Clang and _FORTIFY_SOURCE=3, glibc emitted no bounds
+check for the raw memory functions (memcpy, memmove, mempcpy, memset,
+bcopy, the explicit-bzero family, and the wide wmem* variants) when the
+destination was a counted_by object reached through a function parameter.
+GCC checked in all of these cases.  There are two root causes, both in the
+fortify headers: the mem* wrappers took a plain pointer with no Clang
+object-size hint, and the wmem* wrappers carried a hint in the wrong mode
+(__fortify_clang_overload_arg, mode 1, paired with __glibc_objsize0,
+mode 0).  Patch 1/2 fixes both.
+
+Testing.  The same source was compiled three ways against glibc 2.43, with
+a counted_by destination placed at the end of a PROT_NONE guard page and
+then written past its end through a by-pointer helper:
+
+  - GCC 16:                       abort (overflow caught)
+  - Clang 21, unpatched headers:  no check emitted; the write runs and faults
+  - Clang 21, patch 1/2 applied:  abort (overflow caught)
+
+Patch 2/2 adds that case as debug/tst-fortify-clang-counted-by.c.  It is a
+no-op (reported UNSUPPORTED) on compilers without counted_by, passes on GCC
+and on fixed Clang, and fails on unfixed Clang.
+
+This v2 grew out of a report I sent to the list [2] after reproducing the
+gap independently on glibc 2.43 and master, at which point I found Adrian's
+existing patch and offered to revive it rather than duplicate it.
+
+[1] https://patchwork.sourceware.org/project/glibc/patch/20250327143555.418565-1-adrian.ratiu@collabora.com/
+[2] https://sourceware.org/pipermail/libc-alpha/2026-December/183467.html
+
+Changes since v1:
+  - Rebased onto current master (applies unchanged; authorship preserved).
+  - Added debug/tst-fortify-clang-counted-by.c regression test.
+
+Muhammad Abdullah Maaz (2):
+  fortify: further improve Clang style fortify
+  debug: add Clang counted_by fortify regression test
+
+ debug/Makefile                       |   5 +
+ debug/tst-fortify-clang-counted-by.c | 166 +++++++++++++++++++++++++++
+ libio/bits/stdio2.h                  |  38 ++++--
+ misc/bits/syslog.h                   |   6 +-
+ posix/bits/unistd.h                  |   5 +-
+ stdlib/bits/stdlib.h                 |   5 +-
+ string/bits/string_fortified.h       |  26 +++--
+ string/bits/strings_fortified.h      |  11 +-
+ wcsmbs/bits/wchar2.h                 |  12 +-
+ 9 files changed, 238 insertions(+), 36 deletions(-)
+ create mode 100644 debug/tst-fortify-clang-counted-by.c
+
+
+base-commit: 04e750e75b73957cf1c791535a3f4319534a52fc
+-- 
+2.53.0
+

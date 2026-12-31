@@ -1,0 +1,215 @@
+From 3f1fc002f36f2b4954cf5870e0d400dde6a6a04b Mon Sep 17 00:00:00 2001
+From: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+Date: Thu, 24 Dec 2026 22:51:53 +0500
+Subject: [PATCH v2 2/2] debug: add Clang counted_by fortify regression test
+
+Add a regression test for the preceding fix.  On Clang, _FORTIFY_SOURCE=3
+emitted no bounds check for the raw memory functions (mem*/wmem*) when the
+destination was a counted_by pointer reached through a function parameter:
+the mem* wrappers carried no Clang object-size hint, and the wmem* wrappers
+carried one in the wrong mode.  GCC was unaffected.
+
+The test writes past such a destination through a noinline helper that
+takes the struct by pointer, with the buffer ending on a PROT_NONE guard
+page, and requires _FORTIFY_SOURCE to abort before the write.  On an
+unfixed Clang build the overflow is not caught and the test fails; with
+the fix, and on GCC, the check fires as expected.
+
+Signed-off-by: Muhammad Abdullah Maaz <krnlbash@gmail.com>
+---
+ debug/Makefile                       |   5 +
+ debug/tst-fortify-clang-counted-by.c | 166 +++++++++++++++++++++++++++
+ 2 files changed, 171 insertions(+)
+ create mode 100644 debug/tst-fortify-clang-counted-by.c
+
+diff --git a/debug/Makefile b/debug/Makefile
+index c6c1069b..ac3295f1 100644
+--- a/debug/Makefile
++++ b/debug/Makefile
+@@ -388,6 +388,11 @@ install-bin-script = xtrace
+ 
+ generated += xtrace
+ 
++# Regression test: Clang must fortify counted_by mem*/wmem* reached via a
++# function parameter (companion to the fortify Clang-overload fixes).
++tests += tst-fortify-clang-counted-by
++CFLAGS-tst-fortify-clang-counted-by.c += $(no-fortify-source) -D_FORTIFY_SOURCE=3
++
+ include ../Rules
+ 
+ ifeq ($(run-built-tests),yes)
+diff --git a/debug/tst-fortify-clang-counted-by.c b/debug/tst-fortify-clang-counted-by.c
+new file mode 100644
+index 00000000..ba29f73e
+--- /dev/null
++++ b/debug/tst-fortify-clang-counted-by.c
+@@ -0,0 +1,166 @@
++/* Test that _FORTIFY_SOURCE catches counted_by overflows reached through a
++   function parameter on Clang.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++/* Before the Clang fortify fixes, glibc emitted no bounds check for the
++   raw memory functions (the mem and wmem families) when the destination
++   was a counted_by
++   pointer passed in through a function parameter: the mem* wrappers lacked
++   a Clang object-size hint entirely, and the wmem* wrappers carried one in
++   the wrong mode.  GCC always checked.  This test exercises exactly that
++   pattern: a helper that receives the struct by pointer performs the
++   overflowing copy, and the destination ends on a guard page so that an
++   unchecked write faults instead of silently succeeding.  A working
++   _FORTIFY_SOURCE must abort (SIGABRT) before the write; anything else is
++   a regression.  */
++
++#ifndef _GNU_SOURCE
++# define _GNU_SOURCE 1
++#endif
++
++#include <string.h>
++#include <wchar.h>
++#include <unistd.h>
++#include <signal.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <array_length.h>
++#include <support/check.h>
++#include <support/capture_subprocess.h>
++
++#if !defined __has_attribute
++# define UNSUPPORTED_REASON "compiler does not support __has_attribute"
++#elif !__has_attribute (counted_by)
++# define UNSUPPORTED_REASON "compiler does not support counted_by"
++#elif __USE_FORTIFY_LEVEL < 3
++# define UNSUPPORTED_REASON "test requires _FORTIFY_SOURCE >= 3"
++#endif
++
++#ifndef UNSUPPORTED_REASON
++
++/* Number of destination elements the counted_by field advertises.  */
++# define NELEMS 64
++/* How far past the end to write; big enough to land on the guard page.  */
++# define OVERFLOW 16
++
++static char narrow_src[4096];
++static wchar_t wide_src[4096];
++
++/* Return a buffer of NBYTES writable bytes that ends exactly at a
++   PROT_NONE guard page, so an out-of-bounds write faults.  */
++static void *
++alloc_guarded (size_t nbytes)
++{
++  long pg = sysconf (_SC_PAGESIZE);
++  TEST_VERIFY_EXIT (pg > 0);
++  size_t npages = (nbytes + pg - 1) / pg;
++  if (npages == 0)
++    npages = 1;
++  size_t total = (npages + 1) * pg;
++  char *m = mmap (NULL, total, PROT_READ | PROT_WRITE,
++                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++  TEST_VERIFY_EXIT (m != MAP_FAILED);
++  TEST_VERIFY_EXIT (mprotect (m + npages * pg, pg, PROT_NONE) == 0);
++  return m + npages * pg - nbytes;
++}
++
++/* For each function, a struct whose counted_by pointer is written through a
++   noinline helper taking the struct by parameter, then a child entry point
++   run in a subprocess.  */
++# define NARROW_CASE(name, op)                                          \
++  struct name##_s { size_t n; char *d __attribute__ ((counted_by (n))); }; \
++  __attribute__ ((noinline))                                            \
++  static void name##_via_param (struct name##_s *s) { op; }             \
++  static void                                                           \
++  name##_child (void *closure)                                          \
++  {                                                                     \
++    struct name##_s s;                                                  \
++    s.n = NELEMS;                                                       \
++    s.d = alloc_guarded (NELEMS);                                       \
++    name##_via_param (&s);                                              \
++    _exit (0);                                                          \
++  }
++
++# define WIDE_CASE(name, op)                                            \
++  struct name##_s { size_t n; wchar_t *d __attribute__ ((counted_by (n))); }; \
++  __attribute__ ((noinline))                                            \
++  static void name##_via_param (struct name##_s *s) { op; }             \
++  static void                                                           \
++  name##_child (void *closure)                                          \
++  {                                                                     \
++    struct name##_s s;                                                  \
++    s.n = NELEMS;                                                       \
++    s.d = alloc_guarded (NELEMS * sizeof (wchar_t));                    \
++    name##_via_param (&s);                                              \
++    _exit (0);                                                          \
++  }
++
++NARROW_CASE (memcpy,  memcpy (s->d, narrow_src, s->n + OVERFLOW))
++NARROW_CASE (memmove, memmove (s->d, narrow_src, s->n + OVERFLOW))
++NARROW_CASE (mempcpy, mempcpy (s->d, narrow_src, s->n + OVERFLOW))
++NARROW_CASE (memset,  memset (s->d, 0, s->n + OVERFLOW))
++WIDE_CASE   (wmemcpy,  wmemcpy (s->d, wide_src, s->n + OVERFLOW))
++WIDE_CASE   (wmemmove, wmemmove (s->d, wide_src, s->n + OVERFLOW))
++WIDE_CASE   (wmemset,  wmemset (s->d, 0, s->n + OVERFLOW))
++
++/* Run CHILD in a subprocess and require that _FORTIFY_SOURCE aborted it
++   before the overflowing write (SIGABRT).  A normal exit means the check
++   was never emitted; a SIGSEGV means the unchecked write ran into the
++   guard page.  Either is a regression.  */
++static void
++expect_fortify_abort (const char *name, void (*child) (void *))
++{
++  struct support_capture_subprocess proc
++    = support_capture_subprocess (child, NULL);
++  if (!(WIFSIGNALED (proc.status) && WTERMSIG (proc.status) == SIGABRT))
++    {
++      support_record_failure ();
++      printf ("error: %s: _FORTIFY_SOURCE did not abort the overflow"
++              " (status 0x%x)\n", name, proc.status);
++    }
++  support_capture_subprocess_free (&proc);
++}
++
++static int
++do_test (void)
++{
++  memset (narrow_src, 'A', sizeof (narrow_src));
++  wmemset (wide_src, L'A', array_length (wide_src));
++
++# define CHECK(name) expect_fortify_abort (#name, name##_child)
++  CHECK (memcpy);
++  CHECK (memmove);
++  CHECK (mempcpy);
++  CHECK (memset);
++  CHECK (wmemcpy);
++  CHECK (wmemmove);
++  CHECK (wmemset);
++  return 0;
++}
++
++#else /* UNSUPPORTED_REASON */
++
++static int
++do_test (void)
++{
++  FAIL_UNSUPPORTED (UNSUPPORTED_REASON);
++}
++
++#endif
++
++#include <support/test-driver.c>
+-- 
+2.53.0
+

@@ -1,0 +1,106 @@
+Subject: _FORTIFY_SOURCE=3 silently disabled on Clang for mem*/wmem* with
+         dynamic object sizes (reviving Ratiu's 2025-03 fortify patch)
+
+To: libc-alpha@sourceware.org
+Cc: Adrian Ratiu <adrian.ratiu@collabora.com>
+
+Hi,
+
+While testing _FORTIFY_SOURCE=3 under Clang I hit a gap that I believe is the
+same one Adrian Ratiu described in "fortify: further improve Clang style
+fortify" (libc-alpha, 2025-03-27) [1], which
+does not appear to have landed.
+I have a small reproducer and a measurement that may help motivate merging it.
+
+Summary
+-------
+With -D_FORTIFY_SOURCE=3 on glibc 2.43 (also reproduced on master headers), when
+a counted_by / __builtin_dynamic_object_size destination reaches a fortified call
+through a function parameter (the common "helper writes into a caller's struct"
+pattern), Clang emits NO bounds check for the whole raw-memory family, while GCC
+checks all of them:
+
+  dropped on Clang (checked on GCC): memcpy memmove mempcpy memset bcopy
+      explicit_bzero memset_explicit  and wide  wmemcpy wmemmove wmempcpy wmemset
+  checked on both: strcpy stpcpy strncpy strcat strlcpy snprintf sprintf
+
+With a fixed-size destination Clang checks all of them, so the gap is specific to
+dynamic object sizes.
+
+Ground truth
+------------
+I verified at the machine-code level, not from the headers (asm __*_chk counts are
+misleading here). The reproducer places the destination against a PROT_NONE guard
+page and classifies the child by signal: SIGABRT = fortify aborted before the
+write (protected); SIGSEGV = the overflow executed unchecked (unprotected). GCC
+aborts on every function; Clang SIGSEGVs on the 11 above. A standalone case also
+shows that a correctly-moded overload (pass_dynamic_object_size(0) + __bdos(,0))
+IS honored by Clang, i.e. the fix works.
+
+Root cause (matches Adrian's patch)
+-----------------------------------
+  1. string_fortified.h mem* wrappers take a plain void* dest (no
+     pass_object_size/pass_dynamic_object_size overload) -> __bdos on the inlined
+     parameter folds to (size_t)-1 -> no check.
+  2. wchar2.h wmem* wrappers have the overload but pair
+     __fortify_clang_overload_arg (mode 1) with __glibc_objsize0 (mode 0); the
+     mode mismatch neutralizes it.
+
+Adrian's patch addresses exactly these: it adds the mem* overload and changes the
+wmem* arg from __fortify_clang_overload_arg to __fortify_clang_overload_arg0
+(mode 1 -> 0). On current master both wrappers are still in the unprotected form.
+
+This is a weakened hardening mitigation (defense in depth), not a vulnerability by
+itself, but it silently matters for Clang-built, glibc-based userspace (e.g.
+ChromeOS, Gentoo-clang). I'm happy to contribute the reproducer as a regression
+test if that would help the patch land, and to re-test any revised version.
+
+[1] https://sourceware.org/pipermail/libc-alpha/2025-March/165552.html
+
+Thanks,
+Muhammad Abdullah Maaz
+
+Reproducer (compile on gcc and clang, e.g.
+  cc -O2 -D_GNU_SOURCE -D_FORTIFY_SOURCE=3 repro.c -o repro && ./repro ):
+
+/* _FORTIFY_SOURCE=3: Clang drops the check for a counted_by destination reached
+ * through a function parameter; GCC keeps it. memcpy = affected, strcpy = control.
+ * Build on each: cc -O2 -D_GNU_SOURCE -D_FORTIFY_SOURCE=3 repro.c -o repro && ./repro
+ * Guard page => SIGABRT: fortify fired (protected).  SIGSEGV: overflow ran (UNPROTECTED). */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+struct cb { size_t n; char *d __attribute__((counted_by(n))); };
+static char SRC[8192];
+static char *guard(size_t n){                       /* [d, d+n) ends at a PROT_NONE page */
+    long pg = sysconf(_SC_PAGESIZE);
+    char *m = mmap(0, 2*pg, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+    mprotect(m+pg, pg, PROT_NONE);
+    return m + pg - n;
+}
+__attribute__((noinline)) static void via_memcpy(struct cb *s){ memcpy(s->d, SRC, s->n+16); }
+__attribute__((noinline)) static void via_strcpy(struct cb *s){ strcpy(s->d, SRC); }
+static const char *run(void (*fn)(struct cb*)){
+    pid_t c = fork();
+    if (!c){ struct cb s = { 40, guard(40) }; fn(&s); _exit(0); }
+    int st; waitpid(c, &st, 0);
+    if (WIFSIGNALED(st) && WTERMSIG(st)==SIGABRT) return "SIGABRT  (protected)";
+    if (WIFSIGNALED(st) && WTERMSIG(st)==SIGSEGV) return "SIGSEGV  (UNPROTECTED - overflow executed)";
+    return "no fault";
+}
+int main(void){
+#if defined(__clang__)
+    const char *cc = "clang";
+#else
+    const char *cc = "gcc";
+#endif
+    memset(SRC, 'A', sizeof SRC - 1);
+    printf("%-6s  memcpy(counted_by via param): %s\n", cc, run(via_memcpy));
+    printf("%-6s  strcpy(counted_by via param): %s\n", cc, run(via_strcpy));
+    return 0;
+}
